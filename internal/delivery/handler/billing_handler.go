@@ -344,13 +344,11 @@ func (h *WebhookHandler) HandleAsaasWebhook(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Verify signature
-	signature := r.Header.Get("asaas-signature")
-	if signature == "" {
-		signature = r.Header.Get("X-Asaas-Signature")
-	}
+	// Autenticação: o Asaas envia o token cadastrado no webhook no header
+	// asaas-access-token (não há assinatura HMAC do corpo)
+	token := r.Header.Get("asaas-access-token")
 
-	if !h.paymentProvider.VerifyWebhookSignature(body, signature) {
+	if !h.paymentProvider.VerifyWebhookSignature(body, token) {
 		request.WriteJSON(w, http.StatusUnauthorized,
 			request.Fail("INVALID_SIGNATURE", "webhook signature verification failed", nil))
 		return
