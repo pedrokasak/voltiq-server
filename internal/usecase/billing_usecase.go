@@ -515,7 +515,7 @@ func (uc *BillingUseCase) handlePaymentOverdue(ctx context.Context, event *payme
 }
 
 func (uc *BillingUseCase) handleSubscriptionDeleted(ctx context.Context, event *payment.WebhookEvent) error {
-	subID, ok := event.Payload["subscription"].(string)
+	subID, ok := subscriptionIDFromEvent(event)
 	if !ok {
 		return nil
 	}
@@ -536,7 +536,7 @@ func (uc *BillingUseCase) handleSubscriptionDeleted(ctx context.Context, event *
 }
 
 func (uc *BillingUseCase) handleSubscriptionUpdated(ctx context.Context, event *payment.WebhookEvent) error {
-	subID, ok := event.Payload["subscription"].(string)
+	subID, ok := subscriptionIDFromEvent(event)
 	if !ok {
 		return nil
 	}
@@ -564,6 +564,24 @@ func (uc *BillingUseCase) handleSubscriptionUpdated(ctx context.Context, event *
 	}
 
 	return nil
+}
+
+// subscriptionIDFromEvent extrai o id da assinatura de um evento
+// SUBSCRIPTION_*. Nesses eventos o payload é o próprio objeto da assinatura,
+// então o id está em "id" (e não em "subscription", como nos eventos PAYMENT_*).
+func subscriptionIDFromEvent(event *payment.WebhookEvent) (string, bool) {
+	if event == nil || event.Payload == nil {
+		return "", false
+	}
+	if obj, _ := event.Payload["object"].(string); obj == "subscription" {
+		if id, ok := event.Payload["id"].(string); ok && id != "" {
+			return id, true
+		}
+	}
+	if id, ok := event.Payload["subscription"].(string); ok && id != "" {
+		return id, true
+	}
+	return "", false
 }
 
 // RunDunningJob executes the daily dunning process

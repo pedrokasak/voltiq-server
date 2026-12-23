@@ -3,9 +3,7 @@ package payment
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,9 +25,10 @@ type AsaasProvider struct {
 
 // NewAsaasProvider creates a new Asaas provider
 func NewAsaasProvider(apiKey, webhookKey string, sandbox bool) *AsaasProvider {
-	baseURL := "https://api.asaas.com/api/v3"
+	// URLs atuais da documentação do Asaas (docs.asaas.com, Autenticação)
+	baseURL := "https://api.asaas.com/v3"
 	if sandbox {
-		baseURL = "https://sandbox.asaas.com/api/v3"
+		baseURL = "https://api-sandbox.asaas.com/v3"
 	}
 
 	return &AsaasProvider{
@@ -325,16 +324,15 @@ func (p *AsaasProvider) CreatePayment(ctx context.Context, input CreatePaymentIn
 
 // --- Webhook handling ---
 
-func (p *AsaasProvider) VerifyWebhookSignature(payload []byte, signature string) bool {
-	if p.webhookKey == "" {
+// VerifyWebhookSignature valida o token de autenticação do webhook.
+// O Asaas não assina o corpo: ele envia, no header asaas-access-token, o
+// mesmo token cadastrado no webhook (ASAAS_WEBHOOK_KEY). A comparação é em
+// tempo constante; sem token configurado, todo webhook é recusado.
+func (p *AsaasProvider) VerifyWebhookSignature(_ []byte, token string) bool {
+	if p.webhookKey == "" || token == "" {
 		return false
 	}
-
-	mac := hmac.New(sha256.New, []byte(p.webhookKey))
-	mac.Write(payload)
-	expected := hex.EncodeToString(mac.Sum(nil))
-
-	return hmac.Equal([]byte(expected), []byte(signature))
+	return subtle.ConstantTimeCompare([]byte(p.webhookKey), []byte(token)) == 1
 }
 
 func (p *AsaasProvider) ParseWebhookEvent(payload []byte) (*WebhookEvent, error) {
@@ -357,7 +355,7 @@ func (p *AsaasProvider) ParseWebhookEvent(payload []byte) (*WebhookEvent, error)
 	}
 
 	timestampStr, _ := raw["dateCreated"].(string)
-	timestamp, _ := time.Parse(time.RFC3339, timestampStr)
+	timestamp := parseAsaasTime(timestampStr)
 
 	return &WebhookEvent{
 		ID:        fmt.Sprintf("%v", raw["id"]),
@@ -404,17 +402,44 @@ func (p *AsaasProvider) doRequest(ctx context.Context, method, endpoint string, 
 		return nil, fmt.Errorf("asaas API error: status=%d body=%s", resp.StatusCode, string(respBody))
 	}
 
-	// Parse response to extract data
-	var result map[string]json.RawMessage
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return respBody, nil // Return raw if can't parse
-	}
-
-	if data, ok := result["data"]; ok {
-		return data, nil
-	}
-
+	// Objetos vêm na raiz; listas vêm em {"data": [...]} e são lidas por
+	// ListSubscriptions/ListPayments.
 	return respBody, nil
+}
+
+// asaasLocation é o fuso das datas do Asaas, que vêm sem offset (horário de
+// Brasília, sem horário de verão desde 2019).
+var asaasLocation = time.FixedZone("BRT", -3*60*60)
+
+// parseAsaasTime lê as datas do Asaas: "2006-01-02" (cobranças),
+// "2006-01-02 15:04:05" (webhooks) ou RFC3339. Valor vazio ou inválido
+// retorna o tempo zero.
+func parseAsaasTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, asaasLocation); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func parseAsaasTimePtr(values ...*string) *time.Time {
+	for _, v := range values {
+		if v == nil {
+			continue
+		}
+		if t := parseAsaasTime(*v); !t.IsZero() {
+			return &t
+		}
+	}
+	return nil
 }
 
 // --- Parsers ---
@@ -435,7 +460,7 @@ func (p *AsaasProvider) parseCustomer(data json.RawMessage) *Customer {
 	}
 	json.Unmarshal(data, &c)
 
-	createdAt, _ := time.Parse(time.RFC3339, c.DateCreated)
+	createdAt := parseAsaasTime(c.DateCreated)
 
 	return &Customer{
 		ID:            c.ID,
@@ -469,15 +494,10 @@ func (p *AsaasProvider) parseSubscription(data json.RawMessage) *Subscription {
 	}
 	json.Unmarshal(data, &s)
 
-	createdAt, _ := time.Parse(time.RFC3339, s.DateCreated)
-	updatedAt, _ := time.Parse(time.RFC3339, s.DateUpdated)
-	nextDueDate, _ := time.Parse("2006-01-02", s.NextDueDate)
-
-	var cancelledAt *time.Time
-	if s.DeletedAt != nil {
-		t, _ := time.Parse(time.RFC3339, *s.DeletedAt)
-		cancelledAt = &t
-	}
+	createdAt := parseAsaasTime(s.DateCreated)
+	updatedAt := parseAsaasTime(s.DateUpdated)
+	nextDueDate := parseAsaasTime(s.NextDueDate)
+	cancelledAt := parseAsaasTimePtr(s.DeletedAt)
 
 	return &Subscription{
 		ID:          s.ID,
@@ -504,25 +524,24 @@ func (p *AsaasProvider) parsePayment(data json.RawMessage) *Payment {
 		Status       string  `json:"status"`
 		BillingType  string  `json:"billingType"`
 		DueDate      string  `json:"dueDate"`
-		PaidAt       *string `json:"paidAt"`
-		InvoiceURL   string  `json:"invoiceUrl"`
-		BankSlipURL  string  `json:"bankSlipUrl"`
-		PIXQRCode    string  `json:"pixQrCode"`
-		PIXCode      string  `json:"pixCode"`
-		DateCreated  string  `json:"dateCreated"`
-		DateUpdated  string  `json:"dateUpdated"`
+		// Data do pagamento: paymentDate (liquidação), clientPaymentDate
+		// (data em que o cliente pagou) e confirmedDate (cartão confirmado)
+		PaymentDate       *string `json:"paymentDate"`
+		ClientPaymentDate *string `json:"clientPaymentDate"`
+		ConfirmedDate     *string `json:"confirmedDate"`
+		InvoiceURL        string  `json:"invoiceUrl"`
+		BankSlipURL       string  `json:"bankSlipUrl"`
+		PIXQRCode         string  `json:"pixQrCode"`
+		PIXCode           string  `json:"pixCode"`
+		DateCreated       string  `json:"dateCreated"`
+		DateUpdated       string  `json:"dateUpdated"`
 	}
 	json.Unmarshal(data, &pm)
 
-	dueDate, _ := time.Parse("2006-01-02", pm.DueDate)
-	createdAt, _ := time.Parse(time.RFC3339, pm.DateCreated)
-	updatedAt, _ := time.Parse(time.RFC3339, pm.DateUpdated)
-
-	var paidAt *time.Time
-	if pm.PaidAt != nil {
-		t, _ := time.Parse(time.RFC3339, *pm.PaidAt)
-		paidAt = &t
-	}
+	dueDate := parseAsaasTime(pm.DueDate)
+	createdAt := parseAsaasTime(pm.DateCreated)
+	updatedAt := parseAsaasTime(pm.DateUpdated)
+	paidAt := parseAsaasTimePtr(pm.PaymentDate, pm.ClientPaymentDate, pm.ConfirmedDate)
 
 	return &Payment{
 		ID:             pm.ID,
@@ -553,7 +572,7 @@ func (p *AsaasProvider) parseRefund(data json.RawMessage) *Refund {
 	}
 	json.Unmarshal(data, &r)
 
-	createdAt, _ := time.Parse(time.RFC3339, r.DateCreated)
+	createdAt := parseAsaasTime(r.DateCreated)
 
 	return &Refund{
 		ID:          r.ID,

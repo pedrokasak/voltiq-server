@@ -49,7 +49,7 @@ as permissões do usuário, limites do plano, uso e progresso do onboarding.
 | POST | /auth/logout | apaga o cookie |
 | GET | /invites/{token} | valida convite |
 | POST | /invites/{token}/accept | `{name, password}`; cria o usuário e autentica |
-| POST | /webhooks/asaas | webhook do Asaas (assinatura HMAC) |
+| POST | /webhooks/asaas | webhook do Asaas (token no header asaas-access-token) |
 
 ### Sessão, conta e usuários
 | Método | Rota | Permissão |
